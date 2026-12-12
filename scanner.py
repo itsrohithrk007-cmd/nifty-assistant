@@ -123,6 +123,9 @@ def short_term_row(symbol, df):
     return {
         "symbol": symbol,
         "price": round(price, 2),
+        "atr": round(a, 2),
+        "sma50": round(float(last["sma50"]), 2),
+        "sma200": round(float(last["sma200"]), 2),
         "score": int(last["score"]),
         "signal": signal_label(last["score"]),
         "stop_loss": round(price - 3 * a, 2),
@@ -270,8 +273,70 @@ def fetch_info(symbol):
         return {}
 
 
+def market_status(df):
+    """Is the overall market (Nifty 50 index) weak? Simple, transparent rules."""
+    c = df["Close"].dropna()
+    sma50 = float(c.rolling(50).mean().iloc[-1])
+    d1 = float(c.iloc[-1] / c.iloc[-2] - 1)
+    d5 = float(c.iloc[-1] / c.iloc[-6] - 1)
+    dd = float(c.iloc[-1] / c.tail(252).max() - 1)
+    reasons = []
+    if d1 <= -0.015:
+        reasons.append(f"Nifty fell {d1 * 100:.1f}% in one day")
+    if d5 <= -0.03:
+        reasons.append(f"Nifty fell {d5 * 100:.1f}% in 5 days")
+    below = float(c.iloc[-1]) < sma50
+    if below:
+        reasons.append("Nifty is below its 50-day average")
+    if d1 <= -0.015 or d5 <= -0.03:
+        status = "FALLING"
+    elif below:
+        status = "CAUTION"
+    else:
+        status = "OK"
+    return {
+        "status": status,
+        "d1": round(d1, 4),
+        "d5": round(d5, 4),
+        "from_high": round(dd, 4),
+        "level": round(float(c.iloc[-1]), 2),
+        "reasons": reasons,
+    }
+
+
+def fetch_market():
+    import yfinance as yf
+
+    try:
+        df = yf.download("^NSEI", period="2y", interval="1d", auto_adjust=True, progress=False)
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        return market_status(df)
+    except Exception:
+        return None
+
+
+def fetch_news(symbol, limit=3):
+    """Latest headlines for a stock. Returns [] if anything goes wrong."""
+    import yfinance as yf
+
+    out = []
+    try:
+        for item in (yf.Ticker(symbol + ".NS").news or [])[:limit]:
+            c = item.get("content", item)  # yfinance changed its format over time
+            title = c.get("title")
+            link = ((c.get("canonicalUrl") or {}).get("url")) or c.get("link") or ""
+            src = (c.get("provider") or {}).get("displayName") or c.get("publisher") or ""
+            when = c.get("pubDate") or ""
+            if title:
+                out.append({"title": title, "link": link, "source": src, "date": str(when)[:10]})
+    except Exception:
+        pass
+    return out
+
+
 # ----------------------------------------------------------------------- main
-def build(prices, info_fn):
+def build(prices, info_fn, market=None, news_fn=None):
     short, long_, skipped = [], [], []
     for sym, df in prices.items():
         try:
@@ -289,6 +354,8 @@ def build(prices, info_fn):
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%d %b %Y %H:%M UTC"),
         "short": short,
         "long": long_,
+        "market": market,
+        "news": {s: news_fn(s) for s in prices} if news_fn else {},
         "skipped": skipped,
     }
 
@@ -303,7 +370,7 @@ def main():
     prices = fetch_all(tickers)
     if len(prices) < 10:
         sys.exit(f"Only got data for {len(prices)} stocks - not publishing.")
-    result = build(prices, fetch_info)
+    result = build(prices, fetch_info, fetch_market(), fetch_news)
     (HERE / "docs").mkdir(exist_ok=True)
     (HERE / "docs" / "data.json").write_text(json.dumps(result, indent=1))
     (HERE / "docs" / "index.html").write_text(render(result), encoding="utf-8")
